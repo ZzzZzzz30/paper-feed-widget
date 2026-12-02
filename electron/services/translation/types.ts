@@ -25,3 +25,21 @@ export interface TranslationUsage {
   ollamaChars: number
   totalChars: number
 }
+
+export type TranslationQuotaOverview = {
+  ok: true
+  monthLabel: string
+  nextResetAt: string
+  provider: TranslationProvider
+  allowFallback: boolean
+  quota: {
+    status: 'manual' | 'paused' | 'warning' | 'normal'
+    manualDisabled: boolean
+    localChars: number
+    externalWan: number
+    usedChars: number
+    limitChars: number
+    warnAt: number
+    stopAt: number
+  }
+} | { ok: false; error: string }

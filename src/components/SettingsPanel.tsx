@@ -1,4 +1,5 @@
-import { createContext, useContext, useState, useEffect } from 'react'
+import { createContext, useCallback, useContext, useState, useEffect } from 'react'
+import type { TranslationQuotaOverview } from '../../electron/services/translation/types'
 import { BookOpen, Database, KeyRound, Languages, Library, Settings2 } from 'lucide-react'
 import WindowHeader from './WindowHeader'
 import { broadcastAppearance } from '../styles/theme-channel'
@@ -115,7 +116,7 @@ export default function SettingsPanel() {
               <option value="true">允许</option><option value="false">禁止</option>
             </select>
           </Row>
-          <QuotaDashboard />
+          <QuotaDashboard provider={settings.translation_provider} allowFallback={settings.allow_translation_fallback} />
         </Section>
 
         <Section title="外观" group="reading">
@@ -322,90 +323,106 @@ function SecretSetting({ label, settingKey, placeholder }: { label: string; sett
   )
 }
 
-function QuotaDashboard() {
-  const [data, setData] = useState<any>(null)
-  const [refreshKey, setRefreshKey] = useState(0)
-  useEffect(() => {
-    window.electronAPI.getQuotaOverview().then(setData).catch((err: any) => setData({ ok: false, error: String(err) }))
-  }, [refreshKey])
+function QuotaDashboard({ provider, allowFallback }: { provider?: string; allowFallback?: string }) {
+  const [data, setData] = useState<TranslationQuotaOverview | null>(null)
+  const [externalWan, setExternalWan] = useState('0')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
 
-  const statusColor = (s: string) => s === 'normal' ? 'text-green-400' : s === 'warning' ? 'text-yellow-400' : s === 'paused' ? 'text-red-400' : 'text-red-400'
-  const statusLabel = (s: string) => s === 'normal' ? '正常' : s === 'warning' ? '⚠ 接近限额' : s === 'paused' ? '⛔ 已暂停' : s === 'error' ? '❌ 错误' : '不限'
+  const refresh = useCallback(async () => {
+    try {
+      const overview = await window.electronAPI.getQuotaOverview()
+      setData(overview)
+      if (overview.ok) setExternalWan(String(overview.quota.externalWan))
+    } catch {
+      setData({ ok: false, error: '额度仪表盘加载失败' })
+    }
+  }, [])
 
-  const barColor = (s: string) => s === 'normal' ? 'bg-green-500/60' : s === 'warning' ? 'bg-yellow-500/70' : 'bg-red-500/70'
+  useEffect(() => { void refresh() }, [refresh, provider, allowFallback])
+
+  async function update(action: () => Promise<void>) {
+    setBusy(true)
+    setError('')
+    try {
+      await action()
+      await refresh()
+    } catch {
+      setError('保存失败，请重试。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const button = 'text-xs px-2 py-1 rounded theme-bg-overlay-strong theme-text-secondary disabled:opacity-50'
+  const refreshButton = <button type="button" className={button} onClick={() => update(refresh)} disabled={busy}>刷新用量</button>
 
   if (!data) return <div className="text-xs theme-text-subtle">加载中...</div>
-  if (data.ok === false) return <div className="text-xs text-red-400">额度仪表盘加载失败: {data.error || '未知错误'}</div>
-
-  const quotaCard = (p: any) => (
-    <div key={p.provider} className="rounded-xl p-3 theme-bg-overlay border theme-border-light space-y-2">
-      <div className="flex items-center justify-between">
-        <span className="text-sm font-medium theme-text-secondary">{p.displayName}</span>
-        <span className={`text-[11px] font-medium ${statusColor(p.status)}`}>{statusLabel(p.status)}</span>
-      </div>
-      {p.limitWan > 0 ? (
-        <>
-          <div>
-            <div className="flex justify-between text-[11px] theme-text-muted mb-0.5">
-              <span>{p.usedChars.toLocaleString()} / {p.limitChars.toLocaleString()} 字符</span>
-              <span>{p.percentText}</span>
-            </div>
-            <div className="h-1.5 rounded-full theme-bg-overlay-strong overflow-hidden">
-              <div className={`h-full rounded-full transition-all ${barColor(p.status)}`}
-                style={{ width: Math.min(100, (p.percent || 0) * 100) + '%' }} />
-            </div>
-          </div>
-          <div className="text-[10px] theme-text-subtle space-y-0.5">
-            <div>提醒线: {p.warnAtChars.toLocaleString()} ({Math.round(p.warnRatio * 100)}%) · 停止线: {p.stopAtChars.toLocaleString()} ({Math.round(p.stopRatio * 100)}%)</div>
-            {p.remainingToStop !== null && p.status !== 'paused' && (
-              <div>距自动停止: {p.remainingToStop.toLocaleString()} 字符</div>
-            )}
-            {p.reason && <div className={statusColor(p.status)}>{p.reason}</div>}
-          </div>
-        </>
-      ) : (
-        <div className="text-[11px] text-yellow-400">限额未设置 (不推荐)</div>
-      )}
-      <div className="flex gap-1 flex-wrap">
-        <button onClick={async () => { if (confirm(`确定恢复${p.displayName}？`)) { await window.electronAPI.recoverTranslationProvider(p.provider); setRefreshKey(k => k + 1); } }} className="text-[9px] px-1.5 py-0.5 rounded theme-bg-overlay-strong theme-text-muted hover:theme-text-secondary">恢复</button>
-        <button onClick={async () => { if (confirm(`确定重置${p.displayName}本月统计？`)) { await window.electronAPI.resetTranslationStats(p.provider); setRefreshKey(k => k + 1); } }} className="text-[9px] px-1.5 py-0.5 rounded theme-bg-overlay-strong theme-text-muted hover:theme-text-secondary">重置统计</button>
-        <button onClick={async () => {
-          if (confirm(`确定将${p.displayName}标记为已用完全月额度？\n这将把初始已用量设为 ${p.limitWan} 万字符并自动暂停。`)) {
-            await window.electronAPI.updateSetting(p.provider + '_initial_used_chars', String(p.limitWan))
-            const now = new Date()
-            const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-            await window.electronAPI.updateSetting(p.provider + '_initial_used_month', month)
-            setRefreshKey(k => k + 1)
-          }
-        }} className="text-[9px] px-1.5 py-0.5 rounded theme-bg-overlay-strong text-red-400 hover:text-red-300">额度用完</button>
-      </div>
-      <div className="flex items-center gap-1 text-[10px] mt-1">
-        <span className="theme-text-muted">初始已用(万):</span>
-        <input type="number" defaultValue={p.initialUsedWan} onChange={e => {
-          window.electronAPI.updateSetting(p.provider + '_initial_used_chars', e.target.value)
-          const now = new Date()
-          const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-          window.electronAPI.updateSetting(p.provider + '_initial_used_month', month)
-          setRefreshKey(k => k + 1)
-        }} min="0" step="1" className="w-12 px-1 py-0.5 rounded theme-bg-overlay-strong theme-text-secondary text-[10px] border theme-border-light outline-none" />
-      </div>
-      <div className="text-[10px] theme-text-subtle italic">{p.cloudStatus.usageNote}</div>
+  if (!data.ok) return (
+    <div className="text-xs space-y-2">
+      <p className="text-red-500" role="alert">{data.error}</p>
+      {refreshButton}
     </div>
   )
 
+  const { quota } = data
+  const statusLabel = {
+    manual: '已手动停用',
+    paused: '本月额度已暂停',
+    warning: '接近限额',
+    normal: '额度可用',
+  }[quota.status]
+  const color = { manual: 'text-red-500', paused: 'text-red-500', warning: 'text-yellow-600', normal: 'theme-text-muted' }[quota.status]
+  const aliyunAllowed = quota.status === 'normal' || quota.status === 'warning'
+  const route = data.provider === 'ollama' ? 'Ollama'
+    : aliyunAllowed ? (data.allowFallback ? '阿里云，失败时使用 Ollama' : '阿里云')
+    : data.allowFallback ? 'Ollama' : quota.manualDisabled ? '已手动停用' : '等待下个账期'
+  const reset = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).format(new Date(data.nextResetAt))
+  const canSave = externalWan.trim() !== '' && Number.isSafeInteger(Number(externalWan))
+    && Number(externalWan) >= 0 && Number(externalWan) !== quota.externalWan
+
   return (
-    <div className="space-y-2">
-      <div className="flex items-center gap-2 text-xs">
-        <span className={statusColor(data.globalStatus)}>● {statusLabel(data.globalStatus)}</span>
-        <span className="theme-text-muted">| 主引擎: {data.activeProvider === 'aliyun' ? '阿里云' : 'Ollama'}</span>
-        <span className="theme-text-muted">| 降级: {data.allowFallback ? '开' : '关'}</span>
+    <div className="rounded-xl p-3 theme-bg-overlay border theme-border-light space-y-2 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-medium theme-text-secondary">阿里云机器翻译</span>
+        <span className={color}>{statusLabel}</span>
       </div>
-      <div className="text-[10px] theme-text-subtle">统计周期: {data.monthLabel} · 本地统计，不等同于云端账单</div>
-      {!data.localUsageOk && <div className="text-xs text-red-400">⚠ {data.localUsageError}</div>}
-      {quotaCard(data.providers.aliyun)}
-      <div className="text-[10px] theme-text-subtle italic">
-        免费额度: 阿里云 100万/月 · Ollama 本地不计入
+      <div className="theme-text-muted">翻译路径　{route}</div>
+      <div className="theme-text-muted">{data.monthLabel} · 北京时间</div>
+      <div className="theme-text-secondary">
+        本机预占 {quota.localChars.toLocaleString()} 字符 · 停止线 {quota.stopAt.toLocaleString()} 字符
       </div>
+      <progress
+        aria-label="阿里云本月已计入额度"
+        className="w-full h-1.5"
+        max={quota.stopAt}
+        value={Math.min(quota.usedChars, quota.stopAt)}
+      />
+      <div className="theme-text-muted">计入总量 {quota.usedChars.toLocaleString()} 字符 · 提醒线 {quota.warnAt.toLocaleString()} 字符 · 上限 {quota.limitChars.toLocaleString()} 字符</div>
+      {quota.status === 'manual' && <p className={color}>手动停用跨月有效，开启后继续按本月额度判断。</p>}
+      {quota.status === 'paused' && <p className={color}>本月请求已暂停，{reset}（北京时间）按新账期重新判断。</p>}
+
+      <form className="flex items-center gap-2 flex-wrap" onSubmit={e => {
+        e.preventDefault()
+        if (canSave && !busy) void update(() => window.electronAPI.setAliyunExternalUsage(Number(externalWan)))
+      }}>
+        <label htmlFor="aliyun-external-usage" className="theme-text-muted">本月其他用量（万字符）</label>
+        <input id="aliyun-external-usage" type="number" min="0" step="1" value={externalWan}
+          onChange={e => setExternalWan(e.target.value)}
+          className="w-16 px-1 py-0.5 rounded theme-bg-overlay-strong theme-text-secondary border theme-border-light" />
+        <button type="submit" className={button} disabled={busy || !canSave}>保存</button>
+      </form>
+      <div className="text-[10px] theme-text-subtle">只补记同一阿里云账号在其他设备或应用的用量。实际扣费以阿里云账单为准。</div>
+
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className={button} disabled={busy} onClick={() =>
+          update(() => window.electronAPI.setAliyunManualDisabled(!quota.manualDisabled))
+        }>{quota.manualDisabled ? '开启阿里云' : '手动停用阿里云'}</button>
+        {refreshButton}
+      </div>
+      {error && <p className="text-red-500" role="alert">{error}</p>}
     </div>
   )
 }

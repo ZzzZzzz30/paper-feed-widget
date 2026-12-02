@@ -23,7 +23,7 @@ function getSecret(): string {
   return process.env.ALIYUN_ACCESS_KEY_SECRET || ''
 }
 
-async function translateOne(text: string): Promise<string> {
+async function translateOne(text: string, beforeRequest: () => void): Promise<string> {
   const keyId = getKeyId()
   const secret = getSecret()
   if (!keyId || !secret) throw new TranslationUnavailableError('阿里云 AK 未配置')
@@ -35,7 +35,7 @@ async function translateOne(text: string): Promise<string> {
     SignatureVersion: '1.0', AccessKeyId: getKeyId(),
     Action: 'TranslateGeneral', FormatType: 'text',
     SourceLanguage: 'en', TargetLanguage: 'zh',
-    SourceText: text.slice(0, 5000), Scene: 'general',
+    SourceText: text, Scene: 'general',
     Timestamp: timestamp, SignatureNonce: nonce, RegionId: 'cn-hangzhou',
   }
 
@@ -49,6 +49,7 @@ async function translateOne(text: string): Promise<string> {
   bodyParts.push(`${percentEncode('Signature')}=${percentEncode(params.Signature)}`)
   const body = bodyParts.join('&')
 
+  beforeRequest()
   const resp = await fetch('https://mt.aliyuncs.com/', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -64,9 +65,14 @@ async function translateOne(text: string): Promise<string> {
   return data.Data?.Translated || ''
 }
 
-export async function translateWithAliyun(input: TranslateInput): Promise<TranslateResult> {
-  const titleCn = await translateOne(input.title)
-  const abstractCn = await translateOne(input.abstract.slice(0, 2500))
+export async function translateWithAliyun(
+  input: TranslateInput,
+  beforeRequest: (remainingChars: number) => void,
+): Promise<TranslateResult> {
+  const title = input.title.slice(0, 5000)
+  const abstract = input.abstract.slice(0, 2500)
+  const titleCn = await translateOne(title, () => beforeRequest(title.length + abstract.length))
+  const abstractCn = await translateOne(abstract, () => beforeRequest(abstract.length))
   console.log(`[Translation] #${input.articleId} aliyun ok: ${titleCn.slice(0,30)}`)
   return { title_cn: titleCn, abstract_cn: abstractCn, provider: 'aliyun' }
 }

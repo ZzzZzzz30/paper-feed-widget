@@ -551,3 +551,161 @@ test('conference collection visits years down to the saved minimum and filters o
   assert.equal(Math.max(...visited), new Date().getFullYear())
   assert.equal(h.db.prepare('SELECT MIN(year) AS year FROM articles').get().year, 2024)
 })
+
+function translationHarness(h, initialTime, respond = () => ({ Code: '200', Data: { Translated: '译文' } })) {
+  let now = Date.parse(initialTime)
+  const requests = []
+  const mocks = {
+    '../db': h.api,
+    '../secure-settings': { readSecretSetting: () => 'test-credential' },
+    './ollama-translator': { translateWithOllama: async () => ({ title_cn: '本地标题', abstract_cn: '本地摘要', provider: 'ollama' }) },
+    './types': loadSource('electron/services/translation/types.ts'),
+  }
+  const globals = {
+    Date: class extends Date { constructor(...args) { super(...(args.length ? args : [now])) } },
+    AbortSignal,
+    fetch: async (url, options) => {
+      assert.equal(url, 'https://mt.aliyuncs.com/')
+      const source = new URLSearchParams(options.body).get('SourceText')
+      requests.push(source)
+      const payload = respond(source)
+      return { ok: true, json: async () => payload }
+    },
+  }
+  const quota = loadSource('electron/services/translation/quota.ts', mocks, globals)
+  const aliyun = loadSource('electron/services/translation/aliyun-translator.ts', mocks, globals)
+  return {
+    quota,
+    translation: loadSource('electron/services/translation/service.ts', { ...mocks, './quota': quota, './aliyun-translator': aliyun }, globals),
+    requests,
+    setTime: time => { now = Date.parse(time) },
+  }
+}
+
+function recordAliyunUsage(h, chars, utcTime) {
+  h.db.prepare("INSERT INTO translation_usage (provider,char_count,created_at) VALUES ('aliyun',?,?)").run(chars, utcTime)
+}
+
+test('Aliyun counts Beijing December usage and blocks a crossing request before sending its title', async t => {
+  const h = await database(t)
+  const { quota, translation, requests, setTime } = translationHarness(h, '2026-11-30T19:21:40Z')
+  h.db.prepare("UPDATE settings SET value='true' WHERE key='allow_translation_fallback'").run()
+  recordAliyunUsage(h, 850000, '2026-11-30 15:59:59')
+  recordAliyunUsage(h, 899500, '2026-11-30 19:21:38')
+
+  const before = quota.getTranslationQuotaOverview()
+  assert.equal(before.monthLabel, '2026年12月')
+  assert.equal(before.nextResetAt, '2026-12-31T16:00:00.000Z')
+  assert.equal(before.quota.localChars, 899500)
+  assert.equal(before.quota.stopAt, 900000)
+  assert.equal((await translation.translateArticle({ articleId: 1, title: 'A', abstract: 'a'.repeat(599) })).provider, 'ollama')
+  assert.deepEqual(requests, [])
+  assert.equal(quota.getTranslationQuotaOverview().quota.status, 'paused')
+  assert.equal(quota.getTranslationUsage().aliyunChars, 899500)
+
+  assert.equal((await translation.translateArticle({ articleId: 2, title: 'A', abstract: 'B' })).provider, 'ollama')
+  assert.deepEqual(requests, [])
+  setTime('2026-12-31T16:00:00Z')
+  assert.equal(quota.getTranslationQuotaOverview().quota.status, 'normal')
+  assert.equal((await translation.translateArticle({ articleId: 2, title: 'A', abstract: 'B' })).provider, 'aliyun')
+  assert.deepEqual(requests, ['A', 'B'])
+  assert.equal(quota.getTranslationUsage().aliyunChars, 2)
+})
+
+test('Aliyun keeps manual disable across months and applies external usage only to its billing month', async t => {
+  const h = await database(t)
+  const { quota, translation, requests, setTime } = translationHarness(h, '2026-11-30T16:00:00Z')
+  const input = { articleId: 1, title: 'A', abstract: 'B' }
+  quota.setAliyunExternalUsage(88)
+  assert.equal(quota.getTranslationQuotaOverview().quota.usedChars, 880000)
+  quota.setAliyunManualDisabled(true)
+  setTime('2026-12-31T16:00:00Z')
+  assert.equal(quota.getTranslationQuotaOverview().quota.status, 'manual')
+  assert.equal(quota.getTranslationQuotaOverview().quota.externalWan, 0)
+  await assert.rejects(translation.translateArticle(input), /阿里云翻译已停用/)
+  assert.deepEqual(requests, [])
+  quota.setAliyunManualDisabled(false)
+  assert.equal((await translation.translateArticle(input)).provider, 'aliyun')
+  assert.deepEqual(requests, ['A', 'B'])
+})
+
+test('Aliyun charges reservations for the transmitted text and retains them after an uncertain response', async t => {
+  const h = await database(t)
+  const { quota, translation, requests } = translationHarness(h, '2026-12-01T00:00:00Z', () => {
+    throw new Error('request timed out')
+  })
+  const input = { articleId: 1, title: 'A'.repeat(5100), abstract: 'B'.repeat(2600) }
+  await assert.rejects(translation.translateArticle(input), /request timed out/)
+  assert.deepEqual(requests.map(text => text.length), [5000])
+  assert.equal(quota.getTranslationUsage().aliyunChars, 7500)
+})
+
+test('Aliyun sends nothing when the quota ledger cannot be read or saved', async t => {
+  const h = await database(t)
+  const { translation, requests } = translationHarness(h, '2026-12-01T00:00:00Z')
+  const input = { articleId: 1, title: 'A', abstract: 'B' }
+  h.failRename(true)
+  await assert.rejects(translation.translateArticle(input), /额度检查或保存失败/)
+  assert.deepEqual(requests, [])
+  h.failRename(false)
+  h.db.exec('DROP TABLE translation_usage')
+  await assert.rejects(translation.translateArticle(input), /额度检查或保存失败/)
+  assert.deepEqual(requests, [])
+})
+
+test('Aliyun checks the new month before sending an abstract when the title crosses midnight', async t => {
+  const h = await database(t)
+  const harness = translationHarness(h, '2026-11-30T15:59:59Z', () => {
+    harness.setTime('2026-11-30T16:00:00Z')
+    return { Code: '200', Data: { Translated: '译文' } }
+  })
+  recordAliyunUsage(h, 899999, '2026-11-30 16:00:00')
+  await assert.rejects(harness.translation.translateArticle({ articleId: 1, title: 'A', abstract: 'B' }), /停止线/)
+  assert.deepEqual(harness.requests, ['A'])
+  assert.equal(harness.quota.getTranslationQuotaOverview().quota.status, 'paused')
+  assert.equal(harness.quota.getTranslationUsage().aliyunChars, 899999)
+})
+
+
+test('a packaged reinstall reopens existing articles, read marks, and bookmarks', async t => {
+  const h = await database(t)
+  const articleId = h.db.prepare("INSERT INTO articles (doi,title,journal,year) VALUES ('10.1234/reinstall','Saved article','Test Journal',2026)")
+    .run().lastInsertRowid
+  h.db.prepare("INSERT INTO interactions (article_id,action) VALUES (?,'read'),(?,'bookmark')").run(articleId, articleId)
+  h.api.saveNow()
+
+  const appData = path.join(h.directory, 'Roaming')
+  function packagedApp(installDir) {
+    let userData = path.join(appData, 'legacy-' + path.basename(installDir))
+    const app = {
+      isPackaged: true,
+      getPath: name => name === 'appData' ? appData : userData,
+      setPath: (_name, value) => { userData = value },
+      getAppPath: () => installDir,
+    }
+    loadSource('electron/services/data-directory.ts', { electron: { app } }).configureDataDirectory()
+    return app
+  }
+
+  const oldApp = packagedApp(path.join(h.directory, 'old-install'))
+  const original = path.join(oldApp.getPath('userData'), 'paperfeed.db')
+  fs.copyFileSync(path.join(h.directory, 'paperfeed.db'), original)
+
+  const newApp = packagedApp(path.join(h.directory, 'new-install'))
+  assert.equal(path.join(newApp.getPath('userData'), 'paperfeed.db'), original)
+  const api = loadSource('electron/services/db.ts', {
+    electron: { app: newApp }, './publication-policy': loadSource('electron/services/publication-policy.ts'),
+  }, {
+    setTimeout: () => ({ unref() {} }),
+    clearTimeout() {},
+    setInterval: () => ({ unref() {} }),
+  })
+  await api.initDatabase()
+  try {
+    assert.equal(api.getDb().prepare('SELECT title FROM articles WHERE id=?').get(articleId).title, 'Saved article')
+    const actions = api.getDb().prepare('SELECT action FROM interactions WHERE article_id=? ORDER BY action').all(articleId)
+    assert.deepEqual(Array.from(actions, row => row.action), ['bookmark', 'read'])
+  } finally {
+    api.getDb().close()
+  }
+})

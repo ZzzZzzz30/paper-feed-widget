@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import type { TranslationQuotaOverview } from '../../electron/services/translation/types'
 
 export interface JournalConfig {
   name: string
@@ -78,14 +79,14 @@ interface ElectronAPI {
   savePushState: (payload: { ids: number[]; index: number }) => Promise<{ ok: boolean }>
   loadPushState: () => Promise<{ ids: number[]; index: number } | null>
   getTranslationUsage: () => Promise<{ aliyunChars: number; ollamaChars: number; totalChars: number; ok: boolean; error?: string }>
-  recoverTranslationProvider: (provider: string) => Promise<{ ok: boolean }>
-  resetTranslationStats: (provider: string) => Promise<{ ok: boolean }>
+  setAliyunManualDisabled: (disabled: boolean) => Promise<void>
+  setAliyunExternalUsage: (wan: number) => Promise<void>
   getJournals: () => Promise<Array<{ name: string; issn: string; rssUrl: string }>>
   saveJournals: (journals: Array<{ name: string; issn: string; rssUrl: string }>) => Promise<{ ok: boolean }>
   getConferences: () => Promise<Array<{ id: string; name: string; enabled: boolean }>>
   saveConferences: (conferences: Array<{ id: string; name?: string; enabled: boolean }>) => Promise<{ ok: boolean }>
   syncConferences: () => Promise<{ inserted: number; errors: string[] }>
-  getQuotaOverview: () => Promise<any>
+  getQuotaOverview: () => Promise<TranslationQuotaOverview>
 }
 
 declare global {

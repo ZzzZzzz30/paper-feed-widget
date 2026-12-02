@@ -95,8 +95,8 @@ const api = {
   savePushState: (payload: { ids: number[]; index: number }) => ipcRenderer.invoke('push:save-state', payload),
   loadPushState: () => ipcRenderer.invoke('push:load-state') as Promise<{ ids: number[]; index: number } | null>,
   getTranslationUsage: () => ipcRenderer.invoke('translation:usage') as Promise<{ aliyunChars: number; ollamaChars: number; totalChars: number }>,
-  recoverTranslationProvider: (provider: string) => ipcRenderer.invoke('translation:recover', provider),
-  resetTranslationStats: (provider: string) => ipcRenderer.invoke('translation:reset-stats', provider),
+  setAliyunManualDisabled: (disabled: boolean): Promise<void> => ipcRenderer.invoke('translation:set-aliyun-disabled', disabled),
+  setAliyunExternalUsage: (wan: number): Promise<void> => ipcRenderer.invoke('translation:set-aliyun-external-usage', wan),
   getAppDataInfo: () => ipcRenderer.invoke('app:data-info'),
   openDataDirectory: () => ipcRenderer.invoke('app:open-data-directory'),
   discoverJournal: (name: string) => ipcRenderer.invoke('journals:discover', name),
@@ -106,7 +106,7 @@ const api = {
   getConferences: () => ipcRenderer.invoke('conferences:get') as Promise<Array<{ id: string; name: string; enabled: boolean }>>,
   saveConferences: (conferences: Array<{ id: string; name?: string; enabled: boolean }>) => ipcRenderer.invoke('conferences:save', conferences),
   syncConferences: () => ipcRenderer.invoke('conferences:sync') as Promise<{ inserted: number; errors: string[] }>,
-  getQuotaOverview: () => ipcRenderer.invoke('translation:quota-overview') as Promise<any>,
+  getQuotaOverview: (): Promise<import('./services/translation/types').TranslationQuotaOverview> => ipcRenderer.invoke('translation:quota-overview'),
 }
 
 console.log('[Preload] electronAPI keys =', Object.keys(api))

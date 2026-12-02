@@ -10,7 +10,7 @@ import { getConfiguredMinYear, isEligiblePublicationYear } from './services/publ
 import { fetchAbstractsForArticles } from './services/abstract-fetcher'
 import { generatePushQueue, getQueueSize, selectPushItems } from './services/push-manager'
 import { quickSummary, chat } from './services/analysis/analysis-service'
-import { getTranslationUsage, getSetting, getIntSetting, getFloatSetting, isProviderPaused } from './services/translation/service'
+import { getTranslationUsage, getTranslationQuotaOverview, setAliyunManualDisabled, setAliyunExternalUsage } from './services/translation/quota'
 import { toggleAnalysisBubble, closeAnalysisBubble } from './analysis-bubble-window'
 import { getOrCreateSession } from './services/analysis/analysis-service'
 import { discoverJournal, type JournalConfig } from './services/journal-discovery'
@@ -39,10 +39,6 @@ function spawnFirefox(url: string): Promise<void> {
 
 export function registerIpcHandlers(mainWindow: BrowserWindow): void {
   const db = getDb()
-  const currentMonthKey = () => {
-    const now = new Date()
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-  }
 
   ipcMain.handle('articles:statistics', () => {
     const yearRow = db.prepare("SELECT value FROM settings WHERE key='year_from'").get() as { value?: string } | undefined
@@ -216,10 +212,6 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
       } else {
         writeSettingValue(key, value)
       }
-      const initialUsedMatch = key.match(/^(aliyun)_initial_used_chars$/)
-      if (initialUsedMatch) {
-        db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(`${initialUsedMatch[1]}_initial_used_month`, currentMonthKey())
-      }
     } catch (err) {
       console.error('[Settings] 保存失败:', err)
       throw new Error('设置保存失败')
@@ -368,93 +360,10 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
     }
   })
 
-  ipcMain.handle('translation:usage', async () => {
-    return getTranslationUsage()
-  })
-
-  ipcMain.handle('translation:quota-overview', async () => {
-    try {
-    const usage = getTranslationUsage()
-    const provider = getSetting('translation_provider', 'aliyun')
-    const fallback = getSetting('allow_translation_fallback', 'false') === 'true'
-    const now = new Date()
-    const monthStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`
-
-    function buildQuota(p: string, name: string) {
-      const limitWan = getIntSetting(`${p}_char_limit`, 100)
-      // initial_used_chars 按月隔离：仅当月设置的值生效
-      const savedMonth = getSetting(`${p}_initial_used_month`, '')
-      const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-      const initialWan = savedMonth === currentMonth ? getIntSetting(`${p}_initial_used_chars`, 0) : 0
-      const warnRatio = getFloatSetting(`${p}_warn_ratio`, 0.8)
-      const stopRatio = getFloatSetting(`${p}_stop_ratio`, 0.9)
-      const localChars = usage.aliyunChars
-      const limitChars = limitWan * 10000
-      const initialChars = initialWan * 10000
-      const usedChars = initialChars + localChars
-
-      const warnAt = limitWan > 0 ? Math.floor(limitChars * warnRatio) : 0
-      const stopAt = limitWan > 0 ? Math.floor(limitChars * stopRatio) : 0
-      const percent = limitWan > 0 ? usedChars / limitChars : null
-      const pctText = percent !== null ? (percent * 100).toFixed(1) + '%' : '不限'
-
-      let status = 'normal', reason = ''
-      if (!usage.ok) { status = 'error'; reason = usage.error || '' }
-      else if (limitWan > 0) {
-        const ctrl = db.prepare('SELECT status, reason FROM translation_control WHERE provider = ?').get(p) as { status?: string; reason?: string } | undefined
-        if (ctrl?.status === 'paused') { status = 'paused'; reason = ctrl.reason || '' }
-        else if (ctrl?.status === 'warning') { status = 'warning'; reason = ctrl.reason || '' }
-        else if (percent !== null && percent >= stopRatio) { status = 'paused'; reason = `已达到 ${Math.round(percent*100)}% 限额` }
-        else if (percent !== null && percent >= warnRatio) { status = 'warning'; reason = `已使用 ${Math.round(percent*100)}% 限额` }
-      }
-
-      return {
-        provider: p, displayName: name,
-        limitWan, limitChars, initialUsedWan: initialWan, initialUsedChars: initialChars,
-        localMonthChars: localChars, usedChars,
-        warnRatio, stopRatio, warnAtChars: warnAt, stopAtChars: stopAt,
-        percent, percentText: pctText,
-        remainingToWarn: limitWan > 0 ? Math.max(0, warnAt - usedChars) : null,
-        remainingToStop: limitWan > 0 ? Math.max(0, stopAt - usedChars) : null,
-        remainingToLimit: limitWan > 0 ? Math.max(0, limitChars - usedChars) : null,
-        status, reason, cloudStatus: { available: false, usageNote: '本地统计防超额' },
-      }
-    }
-
-    const aliyun = buildQuota('aliyun', '阿里云机器翻译')
-    const globalStatus = !usage.ok ? 'error'
-      : provider === 'ollama' ? 'normal'
-      : aliyun.status === 'paused' && fallback ? 'warning' : aliyun.status
-
-    return {
-      monthStart, monthLabel: `${now.getFullYear()}年${now.getMonth() + 1}月`,
-      globalStatus, activeProvider: provider, allowFallback: fallback,
-      localUsageOk: usage.ok, localUsageError: usage.error,
-      providers: { aliyun },
-    }
-    } catch (e) {
-      console.error('[quota-overview] 异常:', e)
-      return { ok: false, error: String(e) }
-    }
-  })
-
-  ipcMain.handle('translation:recover', async (_e, provider: string) => {
-    if (provider !== 'aliyun') throw new Error('invalid provider')
-    db.prepare("DELETE FROM translation_control WHERE provider = ?").run(provider)
-    saveNow()
-    return { ok: true }
-  })
-
-  ipcMain.handle('translation:reset-stats', async (_e, provider: string) => {
-    if (provider !== 'aliyun') throw new Error('invalid provider')
-    const monthStart = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}-01`
-    db.prepare("DELETE FROM translation_usage WHERE provider = ? AND created_at >= ?").run(provider, monthStart)
-    db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(`${provider}_initial_used_chars`, '0')
-    db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(`${provider}_initial_used_month`, currentMonthKey())
-    db.prepare("DELETE FROM translation_control WHERE provider = ?").run(provider)
-    saveNow()
-    return { ok: true }
-  })
+  ipcMain.handle('translation:usage', () => getTranslationUsage())
+  ipcMain.handle('translation:quota-overview', () => getTranslationQuotaOverview())
+  ipcMain.handle('translation:set-aliyun-disabled', (_e, disabled: boolean) => setAliyunManualDisabled(disabled))
+  ipcMain.handle('translation:set-aliyun-external-usage', (_e, wan: number) => setAliyunExternalUsage(wan))
 
   ipcMain.handle('open:external-url', async (_e, rawUrl: string) => {
     const url = new URL(rawUrl.trim())
